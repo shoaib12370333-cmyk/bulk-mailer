@@ -4,6 +4,7 @@ import { renderEmail, TEMPLATES, unknownPlaceholders } from '../../shared/templa
 import { api } from './api.js';
 import History from './History.jsx';
 import Recipients from './Recipients.jsx';
+import SmtpLogin from './SmtpLogin.jsx';
 
 const LOGIN_ERRORS = {
   failed: 'Google sign-in did not finish. Please try again.',
@@ -34,6 +35,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState({ text: '', bad: false });
   const [campaigns, setCampaigns] = useState([]);
+  const [privateMail, setPrivateMail] = useState(false);
 
   const result = useMemo(
     () => cleanRecipients([...(sheet?.list ?? []), ...parsePastedList(pasted)]), [sheet, pasted]);
@@ -110,6 +112,10 @@ export default function App() {
           ) : (
             <a className="button primary" href="/auth/google">Sign in with Google</a>
           )}
+          <p className="hint">or</p>
+          {privateMail ? <SmtpLogin onDone={refreshMe} /> : (
+            <button type="button" onClick={() => setPrivateMail(true)}>Use private mail (your own domain)</button>
+          )}
         </div>
       </main>
     );
@@ -119,7 +125,7 @@ export default function App() {
     <main>
       <nav>
         <b>Bulk Mailer</b>
-        <span>{me.user.id} · {me.sentToday}/{me.dailyLimit} in 24h</span>
+        <span>{me.user.email} · {me.sentToday}/{me.dailyLimit} in 24h</span>
         <button className="link" onClick={() => api('/auth/logout', {}).then(() => location.assign('/'))}>Sign out</button>
       </nav>
       {me.demo && <p className="banner">Demo mode: no real mail is sent.</p>}

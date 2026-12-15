@@ -6,8 +6,10 @@ import { OAuth2Client } from 'google-auth-library';
 import { cleanRecipients, isEmail, MAX_RECIPIENTS } from '../shared/recipients.js';
 import { escapeHtml, safeUrl, unknownPlaceholders } from '../shared/templates.js';
 import { ROOT } from './config.js';
+import { emailOf } from './mailer.js';
 import { recentSends } from './queue.js';
 import { encrypt, readToken } from './secure.js';
+import { cleanSmtpSettings, describeSmtpError, SettingsError, smtpAccountId, verifySmtp } from './smtp.js';
 
 const SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
 const DEMO_USER = { id: 'demo@example.com', name: 'Demo User' };
@@ -18,6 +20,23 @@ const LIMITS = {
 };
 
 class BadRequest extends Error {}
+
+// Each try counts until it succeeds, so this site cannot be used to guess mail passwords.
+function createLimiter(windowMs) {
+  const hits = new Map();
+  const recent = (key) => (hits.get(key) ?? []).filter((t) => t > Date.now() - windowMs);
+  return {
+    take(limits) {
+      if (hits.size > 5000) for (const key of hits.keys()) if (!recent(key).length) hits.delete(key);
+      if (limits.some(([key, max]) => recent(key).length >= max)) return false;
+      limits.forEach(([key]) => hits.set(key, [...recent(key), Date.now()]));
+      return true;
+    },
+    giveBack(limits) {
+      limits.forEach(([key]) => hits.set(key, recent(key).slice(0, -1)));
+    },
+  };
+}
 
 function cleanDesign(input) {
   const design = {};
@@ -122,7 +141,8 @@ export function createApp({ config, store, mailer, queue }) {
       const ticket = await client.verifyIdToken({ idToken: tokens.id_token, audience: config.google.clientId });
       const profile = ticket.getPayload();
       if (!profile.email_verified || !tokens.refresh_token) return res.redirect('/?login=failed');
-      const user = { id: profile.email.toLowerCase(), name: profile.name || '' };
+      const email = profile.email.toLowerCase();
+      const user = { id: email, email, name: profile.name || '' };
       await store.saveUser({ ...user, refreshToken: encrypt(config.secret, tokens.refresh_token) });
       req.session.user = user;
       res.redirect('/');
@@ -139,6 +159,28 @@ export function createApp({ config, store, mailer, queue }) {
     res.json({ ok: true });
   });
 
+  const logins = createLimiter(15 * 60 * 1000);
+  app.post('/auth/smtp', async (req, res) => {
+    const settings = cleanSmtpSettings(req.body, { allowLocal: config.allowLocalSmtp });
+    const id = smtpAccountId(settings);
+    const limits = [[`ip:${req.ip}`, 10], [`account:${id}`, 20]];
+    if (!logins.take(limits)) {
+      return res.status(429).json({ error: 'Too many tries. Wait 15 minutes and try again.' });
+    }
+    try {
+      await verifySmtp(config, settings);
+    } catch (error) {
+      return res.status(400).json({ error: describeSmtpError(config, settings, error).message });
+    }
+    logins.giveBack(limits);
+
+    const { email, name, host, port, username, password } = settings;
+    const user = { id, email, name, provider: 'smtp' };
+    await store.saveUser({ ...user, smtp: { host, port, username, password: encrypt(config.secret, password) } });
+    req.session.user = user;
+    res.json({ ok: true });
+  });
+
   app.post('/auth/logout', (req, res) => {
     req.session = null;
     res.json({ ok: true });
@@ -147,8 +189,8 @@ export function createApp({ config, store, mailer, queue }) {
   app.get('/api/me', async (req, res) => {
     const user = req.session.user;
     res.json({
-      user: user ?? null,
-      demo: config.demo,
+      user: user ? { ...user, email: emailOf(user) } : null,
+      demo: config.demo && user?.provider !== 'smtp',
       dailyLimit: config.dailyLimit,
       sentToday: user ? recentSends(await store.getUser(user.id)).length : 0,
     });
@@ -163,8 +205,9 @@ export function createApp({ config, store, mailer, queue }) {
     if (recentSends(user).length >= config.dailyLimit) throw new BadRequest('Daily limit reached.');
     const [sample] = cleanRecipients([req.body.sample]).valid;
     // A test mail only ever goes to the signed-in person.
-    await mailer.send(user, design, { name: sample?.name || user.name, fields: sample?.fields ?? {}, email: user.id });
-    res.json({ to: user.id });
+    const to = emailOf(user);
+    await mailer.send(user, design, { name: sample?.name || user.name, fields: sample?.fields ?? {}, email: to });
+    res.json({ to });
   });
 
   app.post('/api/campaigns', async (req, res) => {
@@ -233,9 +276,13 @@ export function createApp({ config, store, mailer, queue }) {
 
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
-    if (error instanceof BadRequest) return res.status(400).json({ error: error.message });
+    if (error instanceof BadRequest || error instanceof SettingsError) {
+      return res.status(400).json({ error: error.message });
+    }
     if (error.kind) return res.status(502).json({ error: error.message });
     if (error.status === 413) return res.status(413).json({ error: 'That list is too big.' });
+    // Not logged: a broken request body can hold a password.
+    if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ error: 'Bad request.' });
     console.error(error);
     res.status(500).json({ error: 'Something went wrong on the server.' });
   });

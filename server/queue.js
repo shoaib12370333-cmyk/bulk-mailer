@@ -57,7 +57,7 @@ export function createQueue({ config, store, mailer }) {
         if (error.kind === 'limit') {
           await store.patchCampaign(id, { [`${at}.status`]: 'pending' });
           return setStatus(id, 'waiting', {
-            note: 'Gmail asked us to slow down. Trying again in an hour.',
+            note: 'The mail server asked us to slow down. Trying again in an hour.',
             resumeAt: Date.now() + 60 * 60 * 1000,
           });
         }

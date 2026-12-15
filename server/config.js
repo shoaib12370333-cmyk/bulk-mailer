@@ -37,6 +37,9 @@ export function loadConfig(env = process.env) {
     dataDir,
     google,
     demo: !google,
+    render: Boolean(env.RENDER),
+    // Tests only: lets private mail point at a pretend server on this computer.
+    allowLocalSmtp: !production && env.SMTP_ALLOW_LOCAL === '1',
     mongoUri: env.MONGODB_URI || '',
     secret: env.APP_SECRET || localSecret(dataDir),
     dailyLimit: Number(env.DAILY_LIMIT) || 450,
