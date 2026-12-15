@@ -55,10 +55,49 @@ function fileStore(dataDir) {
   };
 }
 
+// Plain-words check of MONGODB_URI for the log when the login is refused. It names the user, host and
+// database (none of them secret) and describes the password without ever printing it.
+export function mongoLoginHint(uri) {
+  const text = String(uri ?? '');
+  const notes = [];
+  if (text !== text.trim()) notes.push('the value has a space or new line at the start or end');
+  if (/^["']|["']$/.test(text.trim())) notes.push('the value is wrapped in quote marks');
+  let url;
+  try {
+    url = new URL(text.trim().replace(/^["']|["']$/g, ''));
+  } catch {
+    notes.push('often this is a password with @ : / ? # in it, which must be written in %-form, or a stray space or quote mark');
+    return `MONGODB_URI cannot be read as a web address (${notes.join('; ')}).`;
+  }
+  if ((text.match(/@/g) || []).length > 1) notes.push('there is more than one @ (a password with @ must be written as %40)');
+  const password = decodeURIComponent(url.password || '');
+  if (!url.username) notes.push('there is no user name in front of the colon');
+  if (!url.password) notes.push('there is no password after the colon');
+  if (/[<>]/.test(password) || /^(PASSWORD|db_password)$/i.test(password)) notes.push('the password is still a placeholder');
+  if (/\s/.test(password)) notes.push('the password contains a space');
+  if (/[^A-Za-z0-9\-_.~%]/.test(url.password)) notes.push('the password has characters that must be written in %-form (@ : / ? # etc.)');
+  if (!/\.mongodb\.net$/.test(url.hostname)) notes.push('the host does not end in .mongodb.net');
+  const database = decodeURIComponent(url.pathname.replace(/^\//, '')) || '(none, so MongoDB uses "test")';
+  return [
+    `user "${decodeURIComponent(url.username)}"`,
+    `host "${url.hostname}"`,
+    `database "${database}"`,
+    `password length ${password.length}`,
+    notes.length ? `Problems: ${notes.join('; ')}.` : 'Nothing looks wrong in the written form, so the user or password is not the one Atlas has.',
+  ].join(', ');
+}
+
 async function mongoStore(uri) {
   const { MongoClient } = await import('mongodb');
   const client = new MongoClient(uri);
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (error) {
+    if (error?.code === 18 || error?.code === 8000 || /auth/i.test(error?.codeName ?? '')) {
+      console.error(`\nMongoDB refused the login. MONGODB_URI has: ${mongoLoginHint(uri)}\n`);
+    }
+    throw error;
+  }
   const db = client.db();
   const users = db.collection('users');
   const campaigns = db.collection('campaigns');
